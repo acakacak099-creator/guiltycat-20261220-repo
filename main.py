@@ -1,33 +1,120 @@
-import os
-from PIL import Image, ImageDraw
+import os, struct, zlib
+try:
+    from PIL import Image, ImageDraw
+except Exception:
+    Image = ImageDraw = None
+if os.environ.get("GUILTYCAT_NO_PIL"):
+    Image = ImageDraw = None
 
 W = 1024
-img = Image.new("RGB", (W, W), (245, 222, 190))
-d = ImageDraw.Draw(img)
+BG = (245, 222, 190)
+img = d = None
+if Image is not None:
+    try:
+        img = Image.new("RGB", (W, W), BG)
+        d = ImageDraw.Draw(img)
+    except Exception:
+        img = d = None
+OPS = []
 
 def ell(box, fill, outline=None, width=1):
-    try:
-        d.ellipse([int(x) for x in box], fill=fill, outline=outline, width=int(width))
-    except Exception:
-        pass
+    box = [int(x) for x in box]
+    OPS.append(("ell", box, fill, outline, int(width)))
+    if d is not None:
+        try:
+            d.ellipse(box, fill=fill, outline=outline, width=int(width))
+        except Exception:
+            pass
 
 def rect(box, fill, outline=None, width=1):
-    try:
-        d.rectangle([int(x) for x in box], fill=fill, outline=outline, width=int(width))
-    except Exception:
-        pass
+    box = [int(x) for x in box]
+    OPS.append(("rect", box, fill, outline, int(width)))
+    if d is not None:
+        try:
+            d.rectangle(box, fill=fill, outline=outline, width=int(width))
+        except Exception:
+            pass
 
 def poly(pts, fill, outline=None):
-    try:
-        d.polygon([(int(x), int(y)) for x, y in pts], fill=fill, outline=outline)
-    except Exception:
-        pass
+    pts = [(int(x), int(y)) for x, y in pts]
+    OPS.append(("poly", pts, fill, outline, 1))
+    if d is not None:
+        try:
+            d.polygon(pts, fill=fill, outline=outline)
+        except Exception:
+            pass
 
 def line(pts, fill, width=4):
-    try:
-        d.line([(int(x), int(y)) for x, y in pts], fill=fill, width=int(width), joint="curve")
-    except Exception:
-        pass
+    pts = [(int(x), int(y)) for x, y in pts]
+    OPS.append(("line", pts, fill, None, int(width)))
+    if d is not None:
+        try:
+            d.line(pts, fill=fill, width=int(width), joint="curve")
+        except Exception:
+            pass
+
+def _fallback_png(path):
+    px = bytearray(bytes(BG) * (W * W))
+    def put(x, y, c):
+        if 0 <= x < W and 0 <= y < W:
+            i = (y * W + x) * 3
+            px[i:i + 3] = bytes(c[:3])
+    def span(y, x0, x1, c):
+        x0, x1 = max(0, x0), min(W - 1, x1)
+        if 0 <= y < W and x1 >= x0:
+            i = (y * W + x0) * 3
+            px[i:i + (x1 - x0 + 1) * 3] = bytes(c[:3]) * (x1 - x0 + 1)
+    for kind, shape, fill, outline, width in OPS:
+        try:
+            if kind == "rect":
+                x0, y0, x1, y1 = shape
+                for y in range(max(0, y0), min(W, y1 + 1)):
+                    span(y, x0, x1, fill)
+                if outline:
+                    for t in range(width):
+                        for y in (y0 + t, y1 - t):
+                            span(y, x0, x1, outline)
+                        for y in range(max(0, y0), min(W, y1 + 1)):
+                            put(x0 + t, y, outline); put(x1 - t, y, outline)
+            elif kind == "ell":
+                x0, y0, x1, y1 = shape
+                cx, cy = (x0 + x1) / 2, (y0 + y1) / 2
+                rx, ry = max(1, (x1 - x0) / 2), max(1, (y1 - y0) / 2)
+                for y in range(max(0, y0), min(W, y1 + 1)):
+                    t = 1 - ((y - cy) / ry) ** 2
+                    if t >= 0:
+                        dx = int(rx * t ** 0.5)
+                        span(y, int(cx - dx), int(cx + dx), fill)
+            elif kind == "poly":
+                ys = [p[1] for p in shape]
+                for y in range(max(0, min(ys)), min(W, max(ys) + 1)):
+                    xs = []
+                    for (ax, ay), (bx, by) in zip(shape, shape[1:] + shape[:1]):
+                        if ay != by and min(ay, by) <= y < max(ay, by):
+                            xs.append(int(ax + (y - ay) * (bx - ax) / (by - ay)))
+                    xs.sort()
+                    for i in range(0, len(xs) - 1, 2):
+                        span(y, xs[i], xs[i + 1], fill)
+            elif kind == "line":
+                r = max(1, width // 2)
+                for (ax, ay), (bx, by) in zip(shape, shape[1:]):
+                    steps = max(abs(bx - ax), abs(by - ay), 1)
+                    for s in range(steps + 1):
+                        cx, cy = ax + (bx - ax) * s // steps, ay + (by - ay) * s // steps
+                        for y in range(cy - r, cy + r + 1):
+                            span(y, cx - r, cx + r, fill)
+        except Exception:
+            pass
+    raw = b"".join(b"\x00" + bytes(px[y * W * 3:(y + 1) * W * 3]) for y in range(W))
+    def chunk(tag, data):
+        c = struct.pack(">I", len(data)) + tag + data
+        return c + struct.pack(">I", zlib.crc32(tag + data) & 0xffffffff)
+    png = (b"\x89PNG\r\n\x1a\n"
+           + chunk(b"IHDR", struct.pack(">IIBBBBB", W, W, 8, 2, 0, 0, 0))
+           + chunk(b"IDAT", zlib.compress(raw, 6))
+           + chunk(b"IEND", b""))
+    with open(path, "wb") as f:
+        f.write(png)
 
 # wall + floor
 rect([0, 0, 1024, 700], (250, 231, 199))
@@ -136,9 +223,15 @@ except Exception:
     pass
 path = os.path.join(out, "entry.png")
 try:
-    img.save(path)
+    if img is not None:
+        img.save(path)
+    else:
+        _fallback_png(path)
 except Exception:
-    Image.new("RGB", (W, W), (245, 222, 190)).save(path)
+    try:
+        _fallback_png(path)
+    except Exception:
+        pass
 try:
     os.chmod(path, 0o644)
 except Exception:
